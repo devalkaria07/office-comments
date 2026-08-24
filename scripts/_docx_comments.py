@@ -24,7 +24,8 @@ from lxml import etree
 from _ooxml_zip import patch_parts
 from _errors import AnchorNotFound, CommentNotFound, CommentError
 from _util import hex8, initials as _initials_of, iso_z, local_z
-from _docx_anchor import W, _w, _set_preserve, _find_phrase, _isolate, _para_runs, _paragraphs
+from _docx_anchor import (W, _w, _set_preserve, _find_phrase, _isolate, _para_runs,
+                          _paragraphs, _child_of)
 
 # --- namespaces (W + XML + the anchor primitives are imported from _docx_anchor, shared with revisions) ---
 W14 = "http://schemas.microsoft.com/office/word/2010/wordml"
@@ -260,6 +261,14 @@ def _ensure_person(people_root, author):
 # (shared with _docx_revisions) and are imported at the top of this module.
 
 
+def _owner_paragraph(el):
+    """The w:p ancestor of `el` (itself if it is one)."""
+    cur = el
+    while cur is not None and cur.tag != _w("p"):
+        cur = cur.getparent()
+    return cur
+
+
 def _anchor_top_level(doc_root, anchor, cid):
     """Insert commentRangeStart/End + a reference run for a brand-new top-level comment."""
     if "paragraph" in anchor and anchor["paragraph"] is not None:
@@ -274,9 +283,19 @@ def _anchor_top_level(doc_root, anchor, cid):
     else:
         p, s, e = _find_phrase(doc_root, anchor["text"], anchor.get("occurrence"))
         first, last = _isolate(p, s, e)
+    # The RANGE markers stay exactly where the isolated span is — including inside a
+    # hyperlink or content control when the comment covers only part of one. Hoisting them
+    # would widen the comment to the whole link (commenting on one word highlighted the
+    # entire link, verified in desktop Word). Only the REFERENCE RUN is hoisted to
+    # paragraph level, so the comment's mark never becomes part of the link itself.
     first.addprevious(_range_el("commentRangeStart", cid))
-    last.addnext(_ref_run(cid))
-    last.addnext(_range_el("commentRangeEnd", cid))
+    end_el = _range_el("commentRangeEnd", cid)
+    last.addnext(end_el)
+    # The reference run must follow the range END (anchoring it relative to `last` would
+    # place it INSIDE the range, which leaves Word computing an empty comment scope), and
+    # is hoisted out of any container so the mark never becomes part of a link.
+    para = _owner_paragraph(first)
+    _child_of(para, end_el).addnext(_ref_run(cid))
 
 
 def _anchor_reply(doc_root, parent_id, cid):

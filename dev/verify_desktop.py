@@ -195,13 +195,99 @@ def check_c_batch(tmp, fails):
         app.Quit()
 
 
+
+def check_d_reference_marks(tmp, fails):
+    """A TRACKED delete across a footnote / comment reference is a native Word operation:
+    Word moves the mark into its own w:del rather than removing it. Assert the skill does
+    the same and that Word accepts/rejects the result correctly - the case a v0.3.1 draft
+    wrongly refused."""
+    app = _word()
+    try:
+        # --- footnote mid-paragraph, authored by Word itself ---
+        f = os.path.join(tmp, "fn_span.docx")
+        doc = app.Documents.Add()
+        doc.Range(0, 0).InsertAfter("The quarterly revenue figures need careful review today.")
+        pos = doc.Content.Text.find("figures") + len("figures")
+        doc.Footnotes.Add(doc.Range(pos, pos), "", "Source: ledger.")
+        if os.path.exists(f):
+            os.remove(f)
+        doc.SaveAs2(f, WD_FORMAT_DOCX)
+        doc.Close(False)
+
+        try:
+            R.delete_tracked(f, {"text": "figures need careful"}, author="Desktop Verifier")
+        except Exception as e:  # noqa: BLE001
+            fails.append(f"D: skill refused a tracked delete Word performs natively: {e}")
+            return
+
+        doc = app.Documents.Open(f)
+        if doc.Revisions.Count != 1:
+            fails.append(f"D: Word sees {doc.Revisions.Count} revisions, expected 1")
+        if doc.Footnotes.Count != 1:
+            fails.append("D: footnote lost before accepting")
+        doc.RejectAllRevisions()
+        # Word renders a footnote mark as  inside Content.Text - strip control
+        # characters before comparing, or the substring check fails spuriously.
+        restored = "".join(ch for ch in doc.Content.Text if ord(ch) >= 32)
+        if "figures need careful" not in restored:
+            fails.append(f"D: reject did not restore the deleted text (got {restored[:60]!r})")
+        if doc.Footnotes.Count != 1:
+            fails.append("D: footnote lost after reject")
+        doc.Close(False)
+
+        # re-run and accept: the footnote should go WITH the deleted text, as in Word
+        os.remove(f)
+        doc = app.Documents.Add()
+        doc.Range(0, 0).InsertAfter("The quarterly revenue figures need careful review today.")
+        pos = doc.Content.Text.find("figures") + len("figures")
+        doc.Footnotes.Add(doc.Range(pos, pos), "", "Source: ledger.")
+        doc.SaveAs2(f, WD_FORMAT_DOCX)
+        doc.Close(False)
+        R.delete_tracked(f, {"text": "figures need careful"}, author="Desktop Verifier")
+        doc = app.Documents.Open(f)
+        doc.AcceptAllRevisions()
+        if doc.Footnotes.Count != 0:
+            fails.append("D: accepting the deletion left the footnote behind")
+        doc.Close(False)
+
+        # --- comment: the reference run AND both range markers must travel ---
+        g = os.path.join(tmp, "cm_span.docx")
+        doc = app.Documents.Add()
+        doc.Range(0, 0).InsertAfter("The quarterly revenue figures need careful review today.")
+        s0 = doc.Content.Text.find("revenue")
+        doc.Comments.Add(doc.Range(s0, s0 + len("revenue")), "Which line?")
+        if os.path.exists(g):
+            os.remove(g)
+        doc.SaveAs2(g, WD_FORMAT_DOCX)
+        doc.Close(False)
+
+        try:
+            R.delete_tracked(g, {"text": "quarterly revenue figures"}, author="Desktop Verifier")
+        except Exception as e:  # noqa: BLE001
+            fails.append(f"D: skill refused a tracked delete across a comment: {e}")
+            return
+        doc = app.Documents.Open(g)
+        if doc.Comments.Count != 1:
+            fails.append("D: comment lost by the tracked delete")
+        doc.RejectAllRevisions()
+        if doc.Comments.Count != 1:
+            fails.append("D: comment lost after reject")
+        elif doc.Comments(1).Scope.Text.strip() != "revenue":
+            fails.append("D: after reject the comment's anchor is "
+                         f"{doc.Comments(1).Scope.Text.strip()!r}, expected 'revenue'")
+        doc.Close(False)
+    finally:
+        app.Quit()
+
+
 def main() -> int:
     fails = []
     tmp = tempfile.mkdtemp(prefix="om_verify_")
     for name, fn in (("A header parity", check_a_header_parity),
                      ("A2 authored header edit", check_a2_authored_header_edit),
                      ("B excel notes coexistence", check_b_excel_notes),
-                     ("C batch render", check_c_batch)):
+                     ("C batch render", check_c_batch),
+                     ("D reference marks in a tracked delete", check_d_reference_marks)):
         n0 = len(fails)
         try:
             fn(tmp, fails)

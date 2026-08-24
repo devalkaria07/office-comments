@@ -29,8 +29,8 @@ from lxml import etree
 from _ooxml_zip import patch_parts, abs_target, _rels_name
 from _errors import RevisionNotFound, AnchorNotFound, AmbiguousAnchor
 from _util import iso_z
-from _docx_anchor import (W, _w, _set_preserve, _find_phrase, _isolate, _para_runs,
-                          _paragraphs, _child_of, _text_segments)
+from _docx_anchor import (W, _w, _set_preserve, _find_phrase_all, _isolate, _para_runs,
+                          _paragraphs, _insert_anchor)
 
 M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 DOC = "word/document.xml"
@@ -106,6 +106,11 @@ _PROP_LABEL = {"rPrChange": "run-format", "pPrChange": "paragraph-format",
 
 
 def _ln(el):
+    """Local name of an element. Returns "" for the non-element nodes lxml also yields
+    from .iter() — XML comments and processing instructions, which templating/XSLT
+    pipelines leave in real documents and which etree.QName() refuses outright."""
+    if not isinstance(el.tag, str):
+        return ""
     return etree.QName(el).localname
 
 
@@ -410,8 +415,8 @@ def _iter_units(doc_root):
             continue   # folded into the row unit
         units.append({"kind": kind, "el": el,
                       "author": el.get(_w("author")), "date": el.get(_w("date"))})
-    for i, u in enumerate(units, 1):
-        u["id"] = i
+    # NB: ids are assigned by _enumerate_stories, which numbers units consecutively across
+    # ALL stories — accept/reject match on that global id, so none is assigned here.
     return units
 
 
@@ -707,7 +712,9 @@ def _all(path, action, author):
                     continue
                 _apply(u, action)
                 applied = True
-            out["n"] += len(units)
+                out["n"] += 1          # count what we APPLIED, not what we considered:
+                                       # a structural change can detach later units, which
+                                       # the guard above skips.
             if applied:
                 ps.set_xml(part, root)
     patch_parts(path, mut)
@@ -728,18 +735,37 @@ def reject_all(path, *, author=None) -> int:
 # authoring: create tracked insertions / deletions
 # ---------------------------------------------------------------------------
 
-def _next_rev_id(roots):
-    """Next free revision id across EVERY story root passed in — w:id values stay unique
-    document-wide even when body, headers and notes all carry revisions."""
-    ids = []
+# Every element that carries a revision w:id, derived from the tables above rather than
+# hand-listed — a hand-written copy previously omitted `numberingChange`, so a document
+# whose only revision was a numbering change restarted ids at 0 and could collide.
+_ID_BEARING = ({"ins", "del", "moveFrom", "moveTo", "cellIns", "cellDel", "cellMerge",
+                "numberingChange", "moveFromRangeStart", "moveToRangeStart"}
+               | set(PROP_CHANGES))
+
+
+def _scan_max_rev_id(roots):
+    ids = [-1]
     for doc_root in roots:
         for el in doc_root.iter():
-            if _ln(el) in ("ins", "del", "moveFrom", "moveTo", "rPrChange", "pPrChange",
-                           "cellIns", "cellDel", "cellMerge") or _ln(el) in PROP_CHANGES:
+            if _ln(el) in _ID_BEARING:
                 v = el.get(_w("id"))
                 if v and v.lstrip("-").isdigit():
                     ids.append(int(v))
-    return (max(ids) + 1) if ids else 0
+    return max(ids)
+
+
+def _next_rev_id(ps, roots):
+    """Next free revision id, unique across EVERY story (body, headers, footers, notes).
+
+    The document-wide scan runs ONCE per patch transaction and is then carried on the
+    PartSet as a counter: a batch of N tracked edits used to re-walk every element of
+    every story 1-2 times per edit, which made a large batch cost O(edits x document)."""
+    seen = getattr(ps, "_max_rev_id", None)
+    if seen is None:
+        seen = _scan_max_rev_id(roots)
+    seen += 1
+    ps._max_rev_id = seen
+    return seen
 
 
 def _match_part(stories, wanted):
@@ -782,13 +808,12 @@ def _anchor_in_stories(ps, anchor):
     matches, counts = [], {}
     for part, _story in stories:
         root = ps.get_xml(part)
-        for p in _paragraphs(root):
-            whole = "".join((t.text or "") for _, t, _ in _text_segments(p))
-            i = whole.find(text)
-            while i != -1:
-                matches.append((part, root, p, i, i + len(text)))
-                counts[part] = counts.get(part, 0) + 1
-                i = whole.find(text, i + 1)
+        # One phrase-matching implementation for the whole skill: _find_phrase does the
+        # per-story scan (comments call it directly on the body), this wrapper only spans
+        # the stories and numbers occurrences across them.
+        for p, s, e in _find_phrase_all(root, text):
+            matches.append((part, root, p, s, e))
+            counts[part] = counts.get(part, 0) + 1
     if not matches:
         raise AnchorNotFound(f"anchor text not found: {text!r}")
     if occurrence is None and len(matches) > 1:
@@ -811,7 +836,7 @@ def _insert_tracked_in(ps, anchor, text, *, author, date=None, before=False):
     Returns the attached `w:ins` element."""
     part, root, p, first, last = _anchor_in_stories(ps, anchor)
     ins = etree.Element(_w("ins"))
-    ins.set(_w("id"), str(_next_rev_id(_all_story_roots(ps))))
+    ins.set(_w("id"), str(_next_rev_id(ps, _all_story_roots(ps))))
     ins.set(_w("author"), author)
     ins.set(_w("date"), date or iso_z())
     r = etree.SubElement(ins, _w("r"))
@@ -821,58 +846,131 @@ def _insert_tracked_in(ps, anchor, text, *, author, date=None, before=False):
     # Hoist out of a hyperlink/content control: inserted text lands BESIDE the
     # container (Word's own behaviour — links don't grow), not inside it.
     if before:
-        _child_of(p, first).addprevious(ins)
+        _insert_anchor(p, first, before=True).addprevious(ins)
     else:
-        _child_of(p, last).addnext(ins)
+        _insert_anchor(p, last, before=False).addnext(ins)
     ps.set_xml(part, root)
     _ensure_tracking_on(ps)
     return ins
 
 
-def _boundary_error(paragraph_anchor):
+# Content a delete/replace must never quietly destroy. Reference marks point at material
+# in OTHER parts (comments.xml, footnotes.xml, endnotes.xml) — removing the mark alone
+# orphans that material and makes Word offer to repair the file. Embedded objects are the
+# user's pictures and shapes: never collateral damage from a text edit.
+_REFERENCE_MARKS = ("commentReference", "footnoteReference", "endnoteReference",
+                    "footnoteRef", "endnoteRef")
+_EMBEDDED = ("drawing", "pict", "object")
+# Text-bearing tags, for spotting content that hides inside a container mid-span:
+# w:t is live text, w:delText is the text of a tracked deletion someone else authored.
+_TEXTISH = ("t", "delText")
+
+
+_OBSTACLE_NAMES = {"hyperlink": "a hyperlink", "sdt": "a content control",
+                   "sdtContent": "a content control", "smartTag": "a smart tag",
+                   "fldSimple": "a field", "ins": "someone else's tracked insertion",
+                   "del": "someone else's tracked deletion",
+                   "moveFrom": "a tracked move", "moveTo": "a tracked move"}
+
+
+def _boundary_error(paragraph_anchor, obstacle=None):
+    """Refuse a delete/replace, naming what is actually in the way. Guidance that blames a
+    hyperlink when the obstacle is a tracked deletion sends an agent looking for a link
+    that isn't there — and, finding none, back to rebuilding the document."""
+    fallback = "a hyperlink or content control"
+    what = _OBSTACLE_NAMES.get(_ln(obstacle), fallback) if obstacle is not None else fallback
     if paragraph_anchor:
         return AnchorNotFound(
-            "this paragraph mixes plain text with a hyperlink/content control; delete or "
-            "replace its pieces by phrase instead (the text before the link, then the "
-            "link text, then the text after)")
+            f"this paragraph mixes plain text with {what}; delete or replace its pieces "
+            f"by phrase instead (the text before it, then that text, then the text after)")
     return AnchorNotFound(
-        "anchor spans across a hyperlink/content-control boundary; delete or replace "
-        "the pieces separately (the text before the link, the link text, the text after)")
+        f"the anchored text spans across {what}; delete or replace the pieces separately "
+        f"(the text before it, that text, then the text after)")
 
 
-def _span_runs(first, last, *, paragraph_anchor=False):
-    """The run elements from `first` to `last` — refusing LOUDLY when the span crosses a
-    container boundary: first/last under different parents, OR any element BETWEEN them
-    that holds visible text (a hyperlink/content control/tracked insertion sitting inside
-    the span would otherwise be silently skipped, leaving its text behind while the
-    command reports success)."""
+def _has_any(el, locals_):
+    return any(el.find(f".//{_w(name)}") is not None for name in locals_)
+
+
+# Comment range markers travel WITH the runs into a tracked deletion — verified against
+# real Word, which moves commentRangeStart/End and the reference run inside its own w:del.
+# Leaving them outside collapses the comment's anchor range to nothing when the deletion
+# is later rejected.
+_CARRIED = ("commentRangeStart", "commentRangeEnd")
+
+
+def _span_members(first, last, *, paragraph_anchor=False, destructive):
+    """Elements from `first` to `last` to act on, in document order.
+
+    Refused in BOTH modes: first/last under different parents, or a non-run element
+    between them carrying text (a hyperlink, a content control, or another author's
+    tracked change) — that content would otherwise be skipped and left behind, or
+    silently relocated.
+
+    `destructive=True` is the direct-edit path, where the elements are REMOVED outright:
+    it additionally refuses a run carrying a comment/footnote reference mark (removing it
+    orphans that comment or note in its own part) or an embedded image/object.
+    `destructive=False` is the tracked path, where nothing is destroyed — the elements are
+    re-parented into a `w:del`, exactly as Word does, so reference marks and pictures ride
+    along and come back intact if the change is rejected.
+    """
     parent = first.getparent()
     if parent is not last.getparent():
-        raise _boundary_error(paragraph_anchor)
+        # One end sits inside a container the other is outside of; name that container.
+        outer = parent if parent is not None and _ln(parent) != "p" else last.getparent()
+        raise _boundary_error(paragraph_anchor, outer)
     sibs = list(parent)
     i0, i1 = sibs.index(first), sibs.index(last)
     window = sibs[i0:i1 + 1]
     for el in window:
-        if el.tag != _w("r") and el.find(f".//{_w('t')}") is not None:
-            raise _boundary_error(paragraph_anchor)
-    return [el for el in window if el.tag == _w("r")]
+        if el.tag != _w("r"):
+            # A container we cannot move: refuse if it holds ANYTHING substantive. Testing
+            # only for text would let a link or content control holding just a picture or a
+            # reference mark slip through, to be silently relocated past the edit.
+            if _has_any(el, _TEXTISH + _REFERENCE_MARKS + _EMBEDDED):
+                raise _boundary_error(paragraph_anchor, el)
+            continue
+        if not destructive:
+            continue
+        if _has_any(el, _REFERENCE_MARKS):
+            raise AnchorNotFound(
+                "this text contains a comment or footnote reference mark, which a direct "
+                "edit would delete outright - orphaning that comment or note. Narrow the "
+                "anchor to exclude it, or make the edit tracked (delete_text / "
+                "replace_text), which keeps the mark and lets the change be rejected")
+        if _has_any(el, _EMBEDDED):
+            raise AnchorNotFound(
+                "this text contains an embedded image or object, which a direct edit would "
+                "delete outright. Narrow the anchor to exclude it, or make the edit tracked "
+                "(delete_text / replace_text)")
+    if destructive:
+        return [el for el in window if el.tag == _w("r")]
+    keep = {_w("r")} | {_w(t) for t in _CARRIED}
+    return [el for el in window if el.tag in keep]
+
+
+def _span_runs(first, last, *, paragraph_anchor=False):
+    """Back-compat alias for the destructive (direct-edit) span."""
+    return _span_members(first, last, paragraph_anchor=paragraph_anchor, destructive=True)
 
 
 def _delete_tracked_in(ps, anchor, *, author, date=None):
     """PartSet-level core of delete_tracked. Returns the attached `w:del` element."""
     part, root, p, first, last = _anchor_in_stories(ps, anchor)
-    span = _span_runs(first, last, paragraph_anchor=anchor.get("paragraph") is not None)
+    span = _span_members(first, last, paragraph_anchor=anchor.get("paragraph") is not None,
+                         destructive=False)
     dl = etree.Element(_w("del"))
-    dl.set(_w("id"), str(_next_rev_id(_all_story_roots(ps))))
+    dl.set(_w("id"), str(_next_rev_id(ps, _all_story_roots(ps))))
     dl.set(_w("author"), author)
     dl.set(_w("date"), date or iso_z())
     first.addprevious(dl)
-    for r in span:
-        _remove(r)
-        dl.append(r)
-        for t in r.findall(_w("t")):
-            t.tag = _w("delText")
-            _set_preserve(t)
+    for el in span:
+        _remove(el)
+        dl.append(el)                      # runs AND any comment range markers, in order
+        if el.tag == _w("r"):
+            for t in el.findall(_w("t")):
+                t.tag = _w("delText")
+                _set_preserve(t)
     ps.set_xml(part, root)
     _ensure_tracking_on(ps)
     return dl
@@ -886,7 +984,7 @@ def _replace_tracked_in(ps, anchor, text, *, author, date=None):
     dl = _delete_tracked_in(ps, anchor, author=author, date=date)
     ins = etree.Element(_w("ins"))
     # the w:del is already attached, so the id minted here is consecutive with its
-    ins.set(_w("id"), str(_next_rev_id(_all_story_roots(ps))))
+    ins.set(_w("id"), str(_next_rev_id(ps, _all_story_roots(ps))))
     ins.set(_w("author"), author)
     ins.set(_w("date"), date or iso_z())
     r = etree.SubElement(ins, _w("r"))
@@ -901,11 +999,12 @@ def _replace_tracked_in(ps, anchor, text, *, author, date=None):
     return ins
 
 
-def insert_tracked(path, anchor, text, *, author, date=None) -> None:
+def insert_tracked(path, anchor, text, *, author, date=None, before=False) -> None:
     """Insert `text` as a tracked insertion, immediately after the anchored phrase (or at the end
     of the anchored paragraph) — in whichever story the anchor lives (body, header, footer,
     footnote, endnote). Turns Track Changes on as well."""
-    patch_parts(path, lambda ps: _insert_tracked_in(ps, anchor, text, author=author, date=date))
+    patch_parts(path, lambda ps: _insert_tracked_in(ps, anchor, text, author=author,
+                                                   date=date, before=before))
 
 
 def delete_tracked(path, anchor, *, author, date=None) -> None:

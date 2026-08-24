@@ -33,6 +33,7 @@ other part is written out with its original bytes, untouched.
 from __future__ import annotations
 
 import io
+import itertools
 import os
 import zipfile
 from pathlib import Path
@@ -42,7 +43,7 @@ from lxml import etree
 
 # Single source of truth for the skill version. SKILL.md `metadata.version` MUST match
 # this; scripts/release.py asserts the two are in sync (see RELEASING.md).
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 # OPC packaging namespaces — the "table of contents" and the cross-reference parts that
 # every .docx/.xlsx/.pptx shares, regardless of which Office app produced it.
@@ -50,6 +51,8 @@ CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
 REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 
 CONTENT_TYPES = "[Content_Types].xml"
+
+_TMP_SEQ = itertools.count()   # unique-per-write suffix for the atomic-swap temp file
 
 
 def serialize(root) -> bytes:
@@ -106,13 +109,15 @@ def read_parts(path):
 
 
 def write_parts(path, infos, data, added=None) -> None:
-    """Rewrite `path` safely: build the whole archive in memory, write it to a sibling
-    temp file, then swap it into place with os.replace (atomic on the same volume,
-    Windows included) — a crash mid-write can then never leave a half-written Office
-    file. Best-effort on Windows: replacing a file requires delete access, so ANY open
-    handle on the target (even a reader, e.g. a workbook another library hasn't closed)
-    blocks the swap with PermissionError; in that case fall back to the pre-0.3.0
-    in-place write rather than fail an operation that used to succeed.
+    """Rewrite `path` safely: build the whole archive in memory, write it to a uniquely
+    named sibling temp file, then swap it into place with os.replace (atomic on the same
+    volume, Windows included) — a crash mid-write can then never leave a half-written
+    Office file. Best-effort: the safe route needs permission to CREATE a file in the
+    directory, and on Windows replacing a file needs delete access, so any open handle on
+    the target (even a reader another library hasn't closed) blocks it. If ANY part of the
+    safe route fails the temp file is removed and the write falls back to the pre-0.3.0
+    in-place write, so no operation that used to succeed starts failing and no stray copy
+    of the document is ever left beside it.
     Existing parts keep their original ZipInfo — entry order, compression type and the
     rest — so anything we didn't change is byte-identical. Brand-new parts in `added`
     ({name: bytes}) are appended afterwards with default DEFLATE compression."""
@@ -122,18 +127,24 @@ def write_parts(path, infos, data, added=None) -> None:
             zout.writestr(info, data[info.filename])
         for name, payload in (added or {}).items():
             zout.writestr(name, payload)
-    tmp = Path(str(path) + ".om-tmp")
-    tmp.write_bytes(buf.getvalue())
+    payload = buf.getvalue()
+    target = Path(path)
+    # A per-process, per-write temp name: two runs patching the same document (or a stale
+    # temp left by an earlier crash) must never collide on one fixed sibling name.
+    tmp = target.with_name(f"{target.name}.om-tmp-{os.getpid()}-{next(_TMP_SEQ)}")
     try:
-        os.replace(tmp, path)
-    except PermissionError:
+        tmp.write_bytes(payload)
+        os.replace(tmp, target)
+    except OSError:
+        # Anything that stops the safe route — the directory forbids creating files, the
+        # target is open elsewhere (Windows needs delete access to replace), a sync client
+        # holds the path — falls back to the pre-0.3.0 in-place write, so no operation
+        # that used to succeed starts failing. Never leave the temp copy behind.
         try:
-            Path(path).write_bytes(buf.getvalue())
-        finally:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+            tmp.unlink()
+        except OSError:
+            pass
+        target.write_bytes(payload)
 
 
 # ---------------------------------------------------------------------------

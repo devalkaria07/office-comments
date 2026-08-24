@@ -9,6 +9,7 @@ the whole spec upfront, and --dry-run leaves the file byte-identical.
 Run: python tests/smoke_docx_edits.py
 """
 import os
+import shutil
 import sys
 import tempfile
 import zipfile
@@ -85,6 +86,407 @@ def _add_header(path, text):
         sect.insert(0, ref)
         ps.set_xml(DOC, root)
     patch_parts(path, mut)
+
+
+# ---- v0.3.1 review-gate regressions -------------------------------------
+def _rich_para(path, kind):
+    """A paragraph whose anchored phrase straddles content a text edit must not destroy."""
+    _base(path, "The revenue figure is wrong.")
+    if kind == "comment":
+        dc.add_comment(path, {"text": "revenue"}, "check", author="A")
+        return
+
+    def mut(ps):
+        # Rebuild as: "The revenue " + <the thing> + "figure is wrong." so the anchored
+        # phrase genuinely straddles it (its own text, if any, is not part of the phrase).
+        root = ps.get_xml(DOC)
+        para = root.find(".//" + _w("p"))
+        for r in para.findall(_w("r")):
+            para.remove(r)
+        r0 = etree.SubElement(para, _w("r"))
+        t0 = etree.SubElement(r0, _w("t"))
+        t0.text = "The revenue "
+        t0.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        if kind == "tracked-del":
+            dl = etree.SubElement(para, _w("del"))
+            dl.set(_w("id"), "77")
+            dl.set(_w("author"), "Old")
+            dl.set(_w("date"), "2026-01-01T00:00:00Z")
+            dr = etree.SubElement(dl, _w("r"))
+            dt = etree.SubElement(dr, _w("delText"))
+            dt.text = "gone "
+        else:
+            r = etree.SubElement(para, _w("r"))
+            if kind == "drawing":
+                etree.SubElement(r, _w("drawing"))
+            else:
+                fr = etree.SubElement(r, _w("footnoteReference"))
+                fr.set(_w("id"), "2")
+        r1 = etree.SubElement(para, _w("r"))
+        t1 = etree.SubElement(r1, _w("t"))
+        t1.text = "figure is wrong."
+        ps.set_xml(DOC, root)
+    patch_parts(path, mut)
+
+
+def _linkdoc(path):
+    """Visit <hyperlink>Google</hyperlink> today."""
+    _base(path, "x")
+
+    def mut(ps):
+        root = ps.get_xml(DOC)
+        para = root.find(".//" + _w("p"))
+        for r in para.findall(_w("r")):
+            para.remove(r)
+        r0 = etree.SubElement(para, _w("r"))
+        t0 = etree.SubElement(r0, _w("t"))
+        t0.text = "Visit "
+        t0.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        link = etree.SubElement(para, _w("hyperlink"))
+        link.set(_w("anchor"), "top")
+        lr = etree.SubElement(link, _w("r"))
+        lt = etree.SubElement(lr, _w("t"))
+        lt.text = "Google"
+        r1 = etree.SubElement(para, _w("r"))
+        t1 = etree.SubElement(r1, _w("t"))
+        t1.text = " today."
+        t1.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        ps.set_xml(DOC, root)
+    patch_parts(path, mut)
+
+
+def review_gate_cases(fails):
+    # (1a) DIRECT edits remove runs outright, so a span containing a comment/footnote
+    #      reference mark or an embedded object must REFUSE rather than destroy it
+    phrase = "The revenue figure is wrong."
+    direct_ops = (("direct delete", lambda f: E.delete_direct(f, {"text": phrase})),
+                  ("direct replace", lambda f: E.replace_direct(f, {"text": phrase}, "X")))
+    for kind, needle in (("comment", "reference mark"), ("footnote", "reference mark"),
+                         ("drawing", "embedded image")):
+        for label, call in direct_ops:
+            f = _newpath()
+            _rich_para(f, kind)
+            before = _parts(f)
+            try:
+                call(f)
+                fails.append(kind + "/" + label + ": expected a refusal, the call succeeded")
+            except _errors.AnchorNotFound as e:
+                if needle not in str(e):
+                    fails.append(kind + "/" + label + ": message lacks " + needle + ": " + str(e))
+            except Exception as e:  # noqa: BLE001
+                fails.append(kind + "/" + label + ": wrong error " + type(e).__name__ + ": " + str(e))
+            if _parts(f) != before:
+                fails.append(kind + "/" + label + ": file modified despite the refusal")
+
+    # (1b) TRACKED edits destroy nothing - they re-parent runs into a w:del, exactly as
+    #      real Word does (verified via Word COM: Word moves the footnoteReference run,
+    #      and a comment's reference run AND both range markers, inside its own w:del).
+    #      So these must SUCCEED, carry the mark along, and reject back to the original.
+    for kind, marker in (("footnote", "footnoteReference"),
+                         ("drawing", "drawing"),
+                         ("comment", "commentReference")):
+        f = _newpath()
+        _rich_para(f, kind)
+        try:
+            R.delete_tracked(f, {"text": phrase}, author="A")
+        except Exception as e:  # noqa: BLE001
+            fails.append(kind + "/tracked delete: refused a native Word operation ("
+                         + type(e).__name__ + ": " + str(e) + ")")
+            continue
+        with zipfile.ZipFile(f) as z:
+            root = etree.fromstring(z.read(DOC))
+        dl = root.find(".//" + _w("del"))
+        if dl is None:
+            fails.append(kind + "/tracked delete: no w:del written")
+            continue
+        if dl.find(".//" + _w(marker)) is None:
+            fails.append(kind + "/tracked delete: " + marker + " was not carried into the w:del")
+        if kind == "comment":
+            for tag in ("commentRangeStart", "commentRangeEnd"):
+                if dl.find(".//" + _w(tag)) is None:
+                    fails.append("comment/tracked delete: " + tag + " left outside the w:del "
+                                 "(rejecting would collapse the comment's range)")
+        R.reject_all(f)
+        if _text(f) != phrase:
+            fails.append(kind + "/tracked delete: reject did not restore " + repr(phrase)
+                         + " (got " + repr(_text(f)) + ")")
+        with zipfile.ZipFile(f) as z:
+            if _w(marker).split("}")[1].encode() not in z.read(DOC):
+                fails.append(kind + "/tracked delete: " + marker + " lost after reject")
+
+    # (1c) another author's tracked deletion inside the span is refused on BOTH paths -
+    #      moving it would restore their text in the wrong place if they reject it
+    for label, call in (("direct delete", lambda f: E.delete_direct(f, {"text": phrase})),
+                        ("tracked delete", lambda f: R.delete_tracked(f, {"text": phrase}, author="A"))):
+        f = _newpath()
+        _rich_para(f, "tracked-del")
+        before = _parts(f)
+        try:
+            call(f)
+            fails.append("tracked-del/" + label + ": expected a refusal, the call succeeded")
+        except _errors.AnchorNotFound as e:
+            if "tracked deletion" not in str(e):
+                fails.append("tracked-del/" + label + ": message lacks 'tracked deletion': " + str(e))
+        except Exception as e:  # noqa: BLE001
+            fails.append("tracked-del/" + label + ": wrong error " + type(e).__name__ + ": " + str(e))
+        if _parts(f) != before:
+            fails.append("tracked-del/" + label + ": file modified despite the refusal")
+
+    # (2) inserting mid-hyperlink stays put; inserting at its end hoists outside the link
+    f = _newpath()
+    _linkdoc(f)
+    E.insert_direct(f, {"text": "Goo"}, "[X]")
+    if _text(f) != "Visit Goo[X]gle today.":
+        fails.append("mid-link insert: got " + repr(_text(f)))
+    f = _newpath()
+    _linkdoc(f)
+    E.insert_direct(f, {"text": "Google"}, "[X]")
+    with zipfile.ZipFile(f) as z:
+        root = etree.fromstring(z.read(DOC))
+    link = root.find(".//" + _w("hyperlink"))
+    if "[X]" in "".join(t.text or "" for t in link.iter(_w("t"))):
+        fails.append("end-of-link insert: new text landed INSIDE the hyperlink")
+
+    # (3) commenting around/inside a hyperlink: the comment must cover EXACTLY the phrase
+    #     asked for (the range markers therefore stay with the span, inside the link when
+    #     the comment covers only part of it - hoisting them widened the comment to the
+    #     whole link, measured in desktop Word), while the reference MARK is hoisted out so
+    #     it never becomes part of the link itself.
+    for phrase in ("Visit Google", "Goo", "Google"):
+        f = _newpath()
+        _linkdoc(f)
+        dc.add_comment(f, {"text": phrase}, "note", author="A")
+        recs = dc.list_comments(f)
+        if len(recs) != 1 or recs[0]["anchor_text"] != phrase:
+            got = [r["anchor_text"] for r in recs]
+            fails.append("comment scope on " + repr(phrase) + ": anchor_text " + repr(got))
+        x = _parts(f)[DOC].decode()
+        h0, h1 = x.find("<w:hyperlink"), x.find("</w:hyperlink>")
+        at = x.find("commentReference")
+        if h0 < at < h1:
+            fails.append("comment on " + repr(phrase)
+                         + ": the reference mark was written inside the hyperlink")
+        # ORDER matters: the mark must follow the range END. Placed inside the range,
+        # the skill's own reader still reports the right anchor text but Word computes
+        # an EMPTY comment scope - a defect only real Word reveals.
+        if not (x.find("commentRangeStart") < x.find("commentRangeEnd") < at):
+            fails.append("comment on " + repr(phrase) + ": marker order is start/end/ref "
+                         "violated (Word would show an empty comment scope)")
+        if (o := _opens(f)) is not True:
+            fails.append("comment on " + repr(phrase) + ": won't open: " + str(o))
+
+    # (4) an XML comment node in the tree must not crash revision authoring
+    f = _newpath()
+    _base(f, "Hello world.")
+
+    def add_xml_comment(ps):
+        root = ps.get_xml(DOC)
+        root.find(_w("body")).append(etree.Comment("build stamp"))
+        ps.set_xml(DOC, root)
+    patch_parts(f, add_xml_comment)
+    try:
+        R.insert_tracked(f, {"text": "world"}, "!", author="A")
+    except Exception as e:  # noqa: BLE001
+        fails.append("xml-comment node: authoring crashed with " + type(e).__name__ + ": " + str(e))
+
+    # (5) quoted numbers / booleans are aggregated spec errors, never a raw TypeError,
+    #     and a rejected spec never changes the file
+    f = _newpath()
+    _base(f, "Hello cruel world.")
+    cid = dc.add_comment(f, {"text": "cruel"}, "q", author="A")
+    dc.set_status(f, cid, True)
+    specs = (
+        ({"author": "A", "edits": [{"action": "insert", "anchor": {"paragraph": "1"}, "text": "!"}]},
+         '"paragraph" must be a number'),
+        ({"author": "A", "edits": [{"action": "replace", "anchor": {"text": "x", "occurrence": "2"},
+                                    "text": "y"}]}, '"occurrence" must be a number'),
+        ({"author": "A", "edits": [{"action": "resolve", "comment_id": cid, "resolved": "false"}]},
+         '"resolved" must be true or false'),
+    )
+    for spec, needle in specs:
+        try:
+            B.apply_edits(f, spec)
+            fails.append("typed-spec: expected CommentError for " + needle)
+        except _errors.CommentError as e:
+            if needle not in str(e):
+                fails.append("typed-spec: message lacks " + needle + ": " + str(e))
+        except Exception as e:  # noqa: BLE001
+            fails.append("typed-spec: raw " + type(e).__name__ + " escaped validate(): " + str(e))
+    if not all(r["resolved"] for r in dc.list_comments(f)):
+        fails.append("typed-spec: a rejected resolve spec still changed the thread")
+
+    # (6) tracked insert-before is reachable
+    f = _newpath()
+    _base(f, "Hello world.")
+    R.insert_tracked(f, {"text": "world"}, "wide ", author="A", before=True)
+    R.accept_all(f)
+    if _text(f) != "Hello wide world.":
+        fails.append("insert before: got " + repr(_text(f)))
+
+    # (7) revision ids stay unique when the only existing revision is a numbering change
+    f = _newpath()
+    _base(f, "Hello world.")
+
+    def add_numbering(ps):
+        root = ps.get_xml(DOC)
+        para = root.find(".//" + _w("p"))
+        ppr = etree.SubElement(para, _w("pPr"))
+        npr = etree.SubElement(ppr, _w("numPr"))
+        ins = etree.SubElement(npr, _w("ins"))
+        ins.set(_w("id"), "500")
+        ins.set(_w("author"), "Old")
+        ins.set(_w("date"), "2026-01-01T00:00:00Z")
+        ps.set_xml(DOC, root)
+    patch_parts(f, add_numbering)
+    R.insert_tracked(f, {"text": "world"}, "!", author="A")
+    with zipfile.ZipFile(f) as z:
+        ids = [el.get(_w("id")) for el in etree.fromstring(z.read(DOC)).iter(_w("ins"))]
+    if len(ids) != len(set(ids)):
+        fails.append("revision id collision with an existing numbering change: " + repr(ids))
+
+
+    # (9) a content control: inserting before its first run must land BESIDE the control,
+    #     never between w:sdtPr and w:sdtContent (markup no schema allows, which Word
+    #     silently repairs by pulling the new text INSIDE the control)
+    f = _newpath()
+    _base(f, "x")
+
+    def sdt_doc(ps):
+        root = ps.get_xml(DOC)
+        para = root.find(".//" + _w("p"))
+        for r in para.findall(_w("r")):
+            para.remove(r)
+        r0 = etree.SubElement(para, _w("r"))
+        t0 = etree.SubElement(r0, _w("t"))
+        t0.text = "Start "
+        t0.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        sdt = etree.SubElement(para, _w("sdt"))
+        etree.SubElement(sdt, _w("sdtPr"))
+        sc = etree.SubElement(sdt, _w("sdtContent"))
+        sr = etree.SubElement(sc, _w("r"))
+        st = etree.SubElement(sr, _w("t"))
+        st.text = "CONTROLTEXT"
+        ps.set_xml(DOC, root)
+    patch_parts(f, sdt_doc)
+    E.insert_direct(f, {"text": "CONTROLTEXT"}, "[X]", before=True)
+    with zipfile.ZipFile(f) as z:
+        root = etree.fromstring(z.read(DOC))
+    sdt = root.find(".//" + _w("sdt"))
+    kids = [c.tag.rsplit("}", 1)[1] for c in sdt]
+    if kids != ["sdtPr", "sdtContent"]:
+        fails.append("content control: insert-before produced invalid children " + repr(kids))
+    if (o := _opens(f)) is not True:
+        fails.append("content control: won't open: " + str(o))
+
+    # (10) a container holding ONLY a picture (no text) inside the span must be refused -
+    #      it cannot be moved, so it would otherwise be silently relocated past the edit
+    f = _newpath()
+    _base(f, "x")
+
+    def pic_control(ps):
+        root = ps.get_xml(DOC)
+        para = root.find(".//" + _w("p"))
+        for r in para.findall(_w("r")):
+            para.remove(r)
+        r0 = etree.SubElement(para, _w("r"))
+        t0 = etree.SubElement(r0, _w("t"))
+        t0.text = "keep "
+        t0.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        sdt = etree.SubElement(para, _w("sdt"))
+        etree.SubElement(sdt, _w("sdtPr"))
+        sc = etree.SubElement(sdt, _w("sdtContent"))
+        pr = etree.SubElement(sc, _w("r"))
+        etree.SubElement(pr, _w("drawing"))
+        r1 = etree.SubElement(para, _w("r"))
+        t1 = etree.SubElement(r1, _w("t"))
+        t1.text = "end"
+        ps.set_xml(DOC, root)
+    patch_parts(f, pic_control)
+    for label, call in (("tracked", lambda g: R.delete_tracked(g, {"text": "keep end"}, author="A")),
+                        ("direct", lambda g: E.delete_direct(g, {"text": "keep end"}))):
+        g = _newpath()
+        shutil.copy(f, g)
+        before = _parts(g)
+        try:
+            call(g)
+            fails.append("picture-only container/" + label + ": expected a refusal")
+        except _errors.AnchorNotFound:
+            pass
+        except Exception as e:  # noqa: BLE001
+            fails.append("picture-only container/" + label + ": wrong error "
+                         + type(e).__name__ + ": " + str(e))
+        if _parts(g) != before:
+            fails.append("picture-only container/" + label + ": file modified despite refusal")
+
+    # (11) a footnote explicitly typed "normal" is authored content, not Word's separator
+    #      boilerplate - it must stay enumerable and editable
+    f = _newpath()
+    _base(f, "Body.")
+    FN = "word/footnotes.xml"
+
+    def add_notes(ps):
+        fns = etree.Element(_w("footnotes"), nsmap={"w": W})
+        for ftype, txt in ((None, "UNTYPED FOOTNOTE"),
+                           ("normal", "EXPLICIT NORMAL FOOTNOTE"),
+                           ("separator", "SEPARATOR BOILERPLATE")):
+            fn = etree.SubElement(fns, _w("footnote"))
+            if ftype:
+                fn.set(_w("type"), ftype)
+            fp = etree.SubElement(fn, _w("p"))
+            fr = etree.SubElement(fp, _w("r"))
+            ft = etree.SubElement(fr, _w("t"))
+            ft.text = txt
+        ps.add_xml_part(FN, fns)
+        ps.ensure_content_type(
+            "/" + FN,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml")
+        ps.rels_for(DOC).add_rel(RNS + "/footnotes", "footnotes.xml")
+    patch_parts(f, add_notes)
+    try:
+        R.insert_tracked(f, {"text": "EXPLICIT NORMAL FOOTNOTE"}, "!", author="A")
+    except Exception as e:  # noqa: BLE001
+        fails.append('footnote typed "normal": not anchorable (' + type(e).__name__
+                     + ": " + str(e) + ")")
+    with zipfile.ZipFile(f) as z:
+        notes = z.read(FN).decode()
+    if "SEPARATOR BOILERPLATE!" in notes:
+        fails.append("footnote separator boilerplate was treated as authored content")
+
+    # (8) a text box written the way Word writes it (mc:Choice + mc:Fallback) is ONE
+    #     paragraph to the anchor engine, not two
+    f = _newpath()
+    _base(f, "Body one.")
+    MCNS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+    WPS = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+
+    def add_textbox(ps):
+        root = ps.get_xml(DOC)
+        para = etree.SubElement(root.find(_w("body")), _w("p"))
+        r = etree.SubElement(para, _w("r"))
+        ac = etree.SubElement(r, "{" + MCNS + "}AlternateContent")
+        ch = etree.SubElement(ac, "{" + MCNS + "}Choice")
+        ch.set("Requires", "wps")
+        dr = etree.SubElement(ch, _w("drawing"))
+        tx = etree.SubElement(dr, "{" + WPS + "}txbx")
+        tc = etree.SubElement(tx, _w("txbxContent"))
+        cp = etree.SubElement(tc, _w("p"))
+        cr = etree.SubElement(cp, _w("r"))
+        ct = etree.SubElement(cr, _w("t"))
+        ct.text = "CALLOUT"
+        fb = etree.SubElement(ac, "{" + MCNS + "}Fallback")
+        pic = etree.SubElement(fb, _w("pict"))
+        tb = etree.SubElement(pic, "{urn:schemas-microsoft-com:vml}textbox")
+        tc2 = etree.SubElement(tb, _w("txbxContent"))
+        cp2 = etree.SubElement(tc2, _w("p"))
+        cr2 = etree.SubElement(cp2, _w("r"))
+        ct2 = etree.SubElement(cr2, _w("t"))
+        ct2.text = "CALLOUT"
+        ps.set_xml(DOC, root)
+    patch_parts(f, add_textbox)
+    try:
+        R.insert_tracked(f, {"text": "CALLOUT"}, "!", author="A")
+    except Exception as e:  # noqa: BLE001
+        fails.append("text box: phrase seen twice (" + type(e).__name__ + ": " + str(e) + ")")
 
 
 def main() -> int:
@@ -310,6 +712,8 @@ def main() -> int:
         fails.append(f"dry-run: bad result {out}")
     if _parts(f) != before:
         fails.append("dry-run: file was modified")
+
+    review_gate_cases(fails)
 
     if fails:
         print("FAIL:")

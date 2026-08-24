@@ -341,7 +341,8 @@ def main() -> int:
             fails.append(f"classic {act}: wrong error {type(e).__name__}: {e}")
 
     # --- v0.3.0: atomic writes leave no temp residue (U0) ---
-    residue = [n for n in os.listdir(tmp) if n.endswith(".om-tmp")]
+    # NB: match the MARKER, not a suffix - the temp name carries a pid/sequence tail.
+    residue = [n for n in os.listdir(tmp) if ".om-tmp" in n]
     if residue:
         fails.append(f"atomic write: temp residue left behind: {residue}")
 

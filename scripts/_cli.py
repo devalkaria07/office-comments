@@ -35,22 +35,49 @@ def module_for(path):
 def docx_only(path):
     """Return the tracked-changes module for a .docx, or a clear error otherwise. Tracked changes
     are a Word-only feature (Excel's revision system is deprecated; PowerPoint has none)."""
-    ext = Path(path).suffix.lower()
-    if ext != ".docx":
-        raise UnsupportedFile(f"tracked changes are a Word-only feature; {ext!r} is not supported "
-                              f"(Excel revisions are deprecated, PowerPoint has none)")
-    if not Path(path).exists():
-        raise UnsupportedFile(f"file not found: {path}")
+    _require_docx(path, "tracked changes are a Word-only feature (Excel revisions are "
+                        "deprecated, PowerPoint has none)")
     return _docx_revisions
 
 
-def docx_path(path):
-    """Validate a .docx path for the Word-only editing commands (edit_text / apply_edits)."""
+def _require_docx(path, why):
     ext = Path(path).suffix.lower()
     if ext != ".docx":
-        raise UnsupportedFile(f"this command is Word-only; {ext!r} is not supported")
+        raise UnsupportedFile(f"{why}; {ext!r} is not supported")
     if not Path(path).exists():
         raise UnsupportedFile(f"file not found: {path}")
+
+
+def docx_path(path):
+    """Validate a .docx path for the Word-only editing commands (edit_text / apply_edits).
+    Same checks as docx_only, its own wording — these commands don't use tracked changes."""
+    _require_docx(path, "this command edits Word files only")
+
+
+# --- shared anchor flags, so every Word editing command takes the same ones -------------
+
+def add_anchor_args(ap, *, part=True) -> None:
+    """Add the standard Word anchor flags to an argparse parser."""
+    ap.add_argument("--anchor-text", dest="anchor_text", help="the phrase to act on")
+    ap.add_argument("--occurrence", type=int, help="which match of --anchor-text (1-based)")
+    ap.add_argument("--paragraph", type=int, help="act on the Nth paragraph's text")
+    if part:
+        ap.add_argument("--part", help="pin the search to one story part "
+                                       "(e.g. header1, footer2, footnotes)")
+
+
+def anchor_from(args):
+    """Build the anchor dict from parsed args — one implementation for every command."""
+    if args.paragraph is not None:
+        anchor = {"paragraph": args.paragraph}
+    elif args.anchor_text:
+        anchor = {"text": args.anchor_text, "occurrence": args.occurrence}
+    else:
+        raise AnchorNotFound('need --anchor-text "phrase" (optional --occurrence N) '
+                             'or --paragraph N')
+    if getattr(args, "part", None):
+        anchor["part"] = args.part
+    return anchor
 
 
 def run(fn) -> int:

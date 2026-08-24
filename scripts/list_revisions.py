@@ -3,9 +3,11 @@
     python scripts/list_revisions.py --file report.docx
     python scripts/list_revisions.py --file report.docx --json
 
---json emits {"revisions": [...]} where each record has id, author, date, type, text, paragraph,
-location, context, move_name and table — the machine-readable view used to pick a revision id
-before accepting or rejecting. The id is positional (document order); re-list after each change.
+--json emits {"revisions": [...]} where each record has id, author, date, type, text,
+paragraph, part, story, location, context, move_name and table — the machine-readable view
+used to pick a revision id before accepting or rejecting. The id is positional across ALL
+stories (body, headers, footers, footnotes, endnotes); part/story name where each change
+lives. Re-list after each change.
 """
 import argparse
 import json

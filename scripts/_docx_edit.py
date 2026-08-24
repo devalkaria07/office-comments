@@ -15,8 +15,8 @@ import copy
 from lxml import etree
 
 from _ooxml_zip import patch_parts
-from _docx_anchor import _w, _set_preserve, _child_of
-from _docx_revisions import _anchor_in_stories, _span_runs
+from _docx_anchor import _w, _set_preserve, _insert_anchor
+from _docx_revisions import _anchor_in_stories, _span_members
 
 
 def _replace_in(ps, anchor, new_text):
@@ -24,7 +24,8 @@ def _replace_in(ps, anchor, new_text):
     formatting. Non-text children fully covered by the phrase (a break the phrase wraps)
     are removed with it — that is what 'replace the phrase' means."""
     part, root, _p, first, last = _anchor_in_stories(ps, anchor)
-    span = _span_runs(first, last, paragraph_anchor=anchor.get("paragraph") is not None)
+    span = _span_members(first, last, paragraph_anchor=anchor.get("paragraph") is not None,
+                         destructive=True)
     keep = span[0]
     for r in span[1:]:
         r.getparent().remove(r)
@@ -51,7 +52,7 @@ def _insert_in(ps, anchor, text, *, before=False):
     t = etree.SubElement(r, _w("t"))
     t.text = text
     _set_preserve(t)
-    top = _child_of(p, edge)
+    top = _insert_anchor(p, edge, before=before)
     (top.addprevious if before else top.addnext)(r)
     ps.set_xml(part, root)
 
@@ -59,7 +60,8 @@ def _insert_in(ps, anchor, text, *, before=False):
 def _delete_in(ps, anchor):
     """Remove the anchored phrase outright (with any non-text children it fully covers)."""
     part, root, _p, first, last = _anchor_in_stories(ps, anchor)
-    for r in _span_runs(first, last, paragraph_anchor=anchor.get("paragraph") is not None):
+    for r in _span_members(first, last, paragraph_anchor=anchor.get("paragraph") is not None,
+                           destructive=True):
         r.getparent().remove(r)
     ps.set_xml(part, root)
 

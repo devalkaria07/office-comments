@@ -4,8 +4,14 @@ The whole list runs inside a single zip-patch transaction (`patch_parts`): if AN
 fails — bad anchor, unknown comment id, invalid spec — the exception aborts before the
 file is written, so the document on disk is completely untouched, and the error names
 the failing edit. Edits apply sequentially in list order against the live document
-tree, exactly as if the individual commands had been run one after another (a later
-anchor sees the results of earlier edits).
+tree, exactly as if the individual commands had been run one after another. Two
+consequences worth knowing, both shared with running the commands by hand:
+
+  * text a TRACKED insertion added is not anchorable by a later entry - it is pending,
+    not real, until accepted (use `"tracked": false` when a later entry must target it);
+  * a TRACKED deletion removes its text from the anchorable string, so later entries
+    using `occurrence` are numbered against the document as it stands by then. Prefer
+    distinctive anchor phrases over occurrence counting in a batch.
 
 Spec shape (see SKILL.md for the full contract):
 
@@ -60,27 +66,40 @@ def validate(spec, cli_author=None) -> list[str]:
             continue
         tracked = e.get("tracked", True)
         if not isinstance(tracked, bool):
-            errors.append(f'{tag}: "tracked" must be true or false')
+            errors.append(f'{tag}: "tracked" must be true or false (not quoted)')
             tracked = True
+        if action == "resolve" and not isinstance(e.get("resolved", True), bool):
+            errors.append(f'{tag} (resolve): "resolved" must be true or false (not quoted) - '
+                          f'the string "false" is not the same as false')
         if action in ("replace", "insert", "delete", "comment"):
             a = e.get("anchor")
             if not isinstance(a, dict) or not (a.get("text") or a.get("paragraph") is not None):
                 errors.append(f'{tag} ({action}): needs an "anchor" with "text" or "paragraph"')
-            elif action == "comment" and a.get("part"):
-                errors.append(f'{tag} (comment): comments are body-anchored; "part" is not '
-                              f'supported for the comment action')
-        if action in ("replace", "insert", "comment") and not e.get("text"):
-            errors.append(f'{tag} ({action}): needs non-empty "text"')
+            else:
+                # Types matter: these reach range checks and would otherwise surface as a raw
+                # Python TypeError mid-transaction instead of an aggregated spec error.
+                if a.get("paragraph") is not None and not isinstance(a["paragraph"], int):
+                    errors.append(f'{tag} ({action}): "paragraph" must be a number, not quoted')
+                if a.get("occurrence") is not None and not isinstance(a["occurrence"], int):
+                    errors.append(f'{tag} ({action}): "occurrence" must be a number, not quoted')
+                if a.get("part") is not None and not isinstance(a["part"], str):
+                    errors.append(f'{tag} ({action}): "part" must be text')
+                if action == "comment" and a.get("part"):
+                    errors.append(f'{tag} (comment): comments are body-anchored; "part" is not '
+                                  f'supported for the comment action')
+        if action in ("replace", "insert", "comment", "reply"):
+            if not e.get("text"):
+                errors.append(f'{tag} ({action}): needs non-empty "text"')
+            elif not isinstance(e["text"], str):
+                errors.append(f'{tag} ({action}): "text" must be text')
         if action == "insert" and e.get("position", "after") not in ("after", "before"):
             errors.append(f'{tag} (insert): "position" must be "after" or "before"')
         if action in ("reply", "resolve") and e.get("comment_id") in (None, ""):
             errors.append(f'{tag} ({action}): needs "comment_id" (from list_comments)')
-        if action == "reply" and not e.get("text"):
-            errors.append(f'{tag} (reply): needs non-empty "text"')
         needs_author = (action in ("comment", "reply")
                         or (action in ("replace", "insert", "delete") and tracked))
         if needs_author and not _edit_author(e, spec, cli_author):
-            errors.append(f'{tag} ({action}): needs an "author" — per edit, at the spec top '
+            errors.append(f'{tag} ({action}): needs an "author" - per edit, at the spec top '
                           f'level, or via --author (never assume one: ask the user)')
     return errors
 
@@ -117,7 +136,7 @@ def _dispatch(ps, e, spec, cli_author):
                                       initials=e.get("initials"), date=date,
                                       parent_id=str(e["comment_id"]), anchor=None)
     elif action == "resolve":
-        _docx_comments._set_status_in(ps, str(e["comment_id"]), bool(e.get("resolved", True)))
+        _docx_comments._set_status_in(ps, str(e["comment_id"]), e.get("resolved", True))
     return None
 
 

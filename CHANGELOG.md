@@ -4,6 +4,96 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-07-19
+
+A hardening release from a full multi-angle code review of v0.3.0. Every fix below is
+guarded by a regression test that fails on v0.3.0.
+
+### Fixed
+- **A DIRECT (untracked) edit can no longer destroy a comment, a footnote or a picture it
+  happens to straddle.** Deleting or replacing a phrase that contained a comment/footnote
+  reference mark removed that mark — leaving the comment or note orphaned in its own part
+  with no anchor — and a phrase containing an inline image removed the image, both silently
+  and both reported as success. Direct edits now refuse such spans, naming what is in the
+  way and pointing at the tracked commands, which handle the same edit safely.
+- **Tracked deletes and replacements now carry a comment's range markers into the
+  deletion**, matching what real Word writes (verified via Word automation: Word moves
+  `commentRangeStart`/`commentRangeEnd` and the reference run inside its own `w:del`).
+  Previously the markers were left outside, so rejecting the change collapsed the comment's
+  anchor to nothing. Tracked edits across footnote/endnote references and inline pictures
+  keep working exactly as before — nothing is destroyed on that path, the content is
+  re-parented and comes back intact if the change is rejected.
+- **A phrase crossing another author's tracked deletion is no longer silently relocated.**
+  The boundary guard only recognised live text (`w:t`), so a pending `w:del` inside the
+  span slipped through and was moved to a different position in the paragraph — which
+  would restore that author's text in the wrong place if their deletion were later
+  rejected. Refusal messages now name the real obstacle (a hyperlink, a content control,
+  someone else's tracked change) instead of always blaming a hyperlink.
+- **A comment's reference mark no longer becomes part of a hyperlink.** Since v0.3.0 made
+  link text anchorable, commenting on a phrase that ended inside a link wrote the comment's
+  mark inside the `w:hyperlink`, so it rendered as link text and would be removed with the
+  link. The mark is now placed at paragraph level, while the range markers stay exactly
+  where the commented phrase is — so a comment on one word of a link still covers just that
+  word, not the whole link.
+- **Text inserted in the middle of a hyperlink stays there.** It used to jump past the
+  whole link. Inserting at a link's edge still lands outside the link, as Word does; and an
+  insert before the first run of a content control now lands beside the control rather than
+  between its properties and its content, which Word silently "repaired" by pulling the new
+  text inside the control.
+- **An edit can no longer step over a hyperlink or content control that holds only a
+  picture.** The guard tested for text, so a container carrying just an image or a
+  reference mark passed unnoticed and was relocated past the edit.
+- **A footnote explicitly typed `normal` is no longer invisible.** Only Word's separator /
+  continuation boilerplate is skipped now; previously any note carrying an explicit type
+  was dropped from the paragraph enumeration, so it could not be found, commented on or
+  edited.
+- **Saving no longer fails where v0.3.0's atomic write could not create its temp file.**
+  A leftover or read-only `.om-tmp` sibling, or a directory that forbids creating files,
+  made every save fail; the fallback covered only the swap step, not the temp write. The
+  temp file now carries a unique per-write name, the fallback covers the whole safe route,
+  and the temp copy is never left behind — earlier, any non-permission failure abandoned a
+  full copy of the document next to it.
+- **A document containing an XML comment no longer breaks tracked-change authoring.**
+  Listing and authoring walked every node and asked lxml for a local name, which raises on
+  the comment and processing-instruction nodes that templating pipelines leave behind.
+- **Batch specs: quoted numbers and quoted booleans are caught up front.** `"paragraph":
+  "4"` or `"occurrence": "2"` escaped validation and surfaced mid-run as a raw Python
+  `TypeError`; `"resolved": "false"` silently RESOLVED a thread instead of reopening it
+  (a non-empty string is truthy). All are now aggregated spec errors, and the file is
+  untouched.
+- **Excel**: a malformed legacy note drawing now reports a clear error instead of an
+  unhandled XML parse failure; a sheet whose classic notes have no usable drawing shapes is
+  refused rather than rebuilt into a file Excel would repair by dropping the notes; new
+  note shapes are allocated above every shape id present, not just the recognised ones;
+  and the workbook read handle is closed even when reading fails.
+- Text boxes are no longer counted twice. Word writes each one under both `mc:Choice` and
+  `mc:Fallback`; enumerating both reported "2 matches" for a phrase the reader sees once
+  and let an edit patch only one of the two copies. Word's footnote separator boilerplate
+  is likewise excluded, so `--paragraph N` in a notes story counts real footnotes.
+- `accept --all` / `reject --all` now report the number of changes actually applied, not
+  the number considered (a structural change can detach later ones, which are skipped).
+- New revision ids account for numbering changes, which the id scan previously missed —
+  a document whose only revision was a numbering change could mint a colliding id.
+
+### Added
+- `insert_text --before` — author a tracked insertion BEFORE the anchor. The capability
+  existed in the batch action and in `edit_text`, but had no tracked-insert CLI route.
+
+### Changed
+- Anchor flags (`--anchor-text`, `--occurrence`, `--paragraph`, `--part`) now come from one
+  shared definition, so every Word editing command takes exactly the same set; four
+  copy-pasted implementations had already begun to drift.
+- `edit_text` and `apply_edits` no longer reject a non-Word file by blaming tracked
+  changes — a feature neither command uses.
+- One phrase-matching implementation is now shared by comments and edits, and one
+  relationship-target resolver by all three formats.
+- SKILL.md states that Word comments anchor in the document body only (no `--part`, and
+  `--occurrence` counts body matches, unlike the editing commands), and warns that inside
+  a batch a tracked deletion renumbers later `occurrence` values — prefer distinctive
+  anchor phrases.
+- A batch of many tracked edits is markedly faster: the revision-id scan ran over every
+  story on every edit (twice per replace) and now runs once per file.
+
 ## [0.3.0] - 2026-07-19
 
 ### Added

@@ -24,7 +24,7 @@ import zipfile
 
 from lxml import etree
 
-from _ooxml_zip import patch_parts, _rels_name
+from _ooxml_zip import patch_parts, _rels_name, abs_target as _abs_target
 from _errors import AnchorNotFound, CommentNotFound, CommentError
 from _util import guid, utc_now
 
@@ -121,20 +121,6 @@ def _rels_by_type(get_bytes, part):
     return by_id, by_type
 
 
-def _abs_target(base_part, target):
-    if target.startswith("/"):       # absolute package path (openpyxl writes these)
-        return target[1:]
-    base = base_part.rsplit("/", 1)[0]
-    out = []
-    for p in (base + "/" + target).split("/"):
-        if p == "..":
-            if out:
-                out.pop()
-        elif p not in ("", "."):
-            out.append(p)
-    return "/".join(out)
-
-
 def _sheet_map(get_bytes):
     wb = etree.fromstring(get_bytes("xl/workbook.xml"))
     by_id, _ = _rels_by_type(get_bytes, "xl/workbook.xml")
@@ -185,44 +171,46 @@ def list_comments(path) -> list[dict]:
             cell_sheets = {}
 
         records = []
-        for sname, sheet_part in sheet_map.items():
-            tpart = _sheet_part_rel(get, sheet_part, REL_THREADED)
-            raw = get(tpart) if tpart else None
-            if not raw:
-                continue
-            root = etree.fromstring(raw)
-            tcs = list(root.iter(f"{{{TC}}}threadedComment"))
-            done_of_root = {tc.get("id"): (tc.get("done") in ("1", "true"))
-                            for tc in tcs if tc.get("parentId") is None}
-            for tc in tcs:
-                cid, parent, ref = tc.get("id"), tc.get("parentId"), tc.get("ref")
-                root_id = parent or cid
-                tnode = tc.find(f"{{{TC}}}text")
-                val = None
-                if sname in cell_sheets:
-                    try:
-                        val = cell_sheets[sname][ref].value
-                    except Exception:
-                        val = None
-                records.append({
-                    "id": cid,
-                    "thread_id": root_id,
-                    "parent_id": parent,
-                    "is_reply": parent is not None,
-                    "author": persons.get(tc.get("personId")),
-                    "date": tc.get("dT"),
-                    "text": tnode.text if tnode is not None else "",
-                    "resolved": done_of_root.get(root_id, False),
-                    "anchor": {"kind": "xlsx", "sheet": sname, "cell": ref},
-                    "anchor_text": "" if val is None else str(val),
-                    "context": "" if val is None else f"{ref} = {val!r}",
-                    "location": f"{sname}!{ref}",
-                })
-        if wb is not None:
-            try:
-                wb.close()   # a lingering read handle would force writes off the atomic path
-            except Exception:
-                pass
+        try:
+            for sname, sheet_part in sheet_map.items():
+                tpart = _sheet_part_rel(get, sheet_part, REL_THREADED)
+                raw = get(tpart) if tpart else None
+                if not raw:
+                    continue
+                root = etree.fromstring(raw)
+                tcs = list(root.iter(f"{{{TC}}}threadedComment"))
+                done_of_root = {tc.get("id"): (tc.get("done") in ("1", "true"))
+                                for tc in tcs if tc.get("parentId") is None}
+                for tc in tcs:
+                    cid, parent, ref = tc.get("id"), tc.get("parentId"), tc.get("ref")
+                    root_id = parent or cid
+                    tnode = tc.find(f"{{{TC}}}text")
+                    val = None
+                    if sname in cell_sheets:
+                        try:
+                            val = cell_sheets[sname][ref].value
+                        except Exception:
+                            val = None
+                    records.append({
+                        "id": cid,
+                        "thread_id": root_id,
+                        "parent_id": parent,
+                        "is_reply": parent is not None,
+                        "author": persons.get(tc.get("personId")),
+                        "date": tc.get("dT"),
+                        "text": tnode.text if tnode is not None else "",
+                        "resolved": done_of_root.get(root_id, False),
+                        "anchor": {"kind": "xlsx", "sheet": sname, "cell": ref},
+                        "anchor_text": "" if val is None else str(val),
+                        "context": "" if val is None else f"{ref} = {val!r}",
+                        "location": f"{sname}!{ref}",
+                    })
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()   # a lingering read handle forces writes off the atomic path
+                except Exception:
+                    pass
     return records
 
 
@@ -380,7 +368,12 @@ def _classic_vml(raw_v, classic_refs):
         return [], []
     want = set(classic_refs)
     shapes, ids = [], []
-    for sh in etree.fromstring(raw_v).iter(f"{{{_V}}}shape"):
+    try:
+        vroot = etree.fromstring(raw_v)
+    except etree.XMLSyntaxError as e:
+        raise CommentError("this sheet's legacy note drawing (VML) is malformed, so the "
+                           f"existing notes cannot be preserved safely: {e}") from e
+    for sh in vroot.iter(f"{{{_V}}}shape"):
         cd = sh.find(f"{{{_XC}}}ClientData")
         if cd is None or cd.get("ObjectType") != "Note":
             continue
@@ -473,7 +466,17 @@ def _rebuild_legacy(ps, sheet_part, troot):
         cel.set("authorId", str(author_index.get(a, 0)))
         clist.append(cel)
     shapes, ids = _classic_vml(raw_v, [ref for ref, _c, _a in classic])
-    next_shape = max([1024] + ids) + 1        # new note shapes go ABOVE preserved ids
+    # Allocate above EVERY shape id present in the file, not just the ones we preserved:
+    # a foreign shape id we could not attribute must never be re-minted for a new note.
+    all_ids = [int(m) for m in re.findall(r"_x0000_s(\d+)", (raw_v or b"").decode("utf-8", "ignore"))]
+    next_shape = max([1024] + ids + all_ids) + 1
+    if classic and not shapes:
+        # Classic note rows with no note shape to display them: Excel requires a shape per
+        # legacy comment and repairs the file by dropping the WHOLE comments part, so
+        # rebuilding here would silently destroy the notes we are trying to protect.
+        raise CommentError("this sheet has classic notes whose drawing shapes are missing or "
+                           "unreadable; office-markup won't rebuild it, because Excel would "
+                           "drop the notes. Re-save the workbook in Excel first")
 
     for idx, rt in enumerate(roots):
         rid, ref = rt.get("id"), rt.get("ref")

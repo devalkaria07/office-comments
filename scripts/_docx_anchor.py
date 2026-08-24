@@ -40,6 +40,18 @@ XML = "http://www.w3.org/XML/1998/namespace"
 _TRANSPARENT = {"hyperlink", "smartTag", "sdt", "sdtContent", "fldSimple", "dir", "bdo",
                 "customXml"}
 
+# Markup-compatibility: Word writes a text box TWICE — the modern shape under mc:Choice and
+# a legacy picture copy under mc:Fallback. Only one is ever displayed, so enumerating both
+# would double-count every text-box paragraph (spurious "2 matches" for a phrase the reader
+# sees once, and an edit that patches only one of the two copies).
+MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+_FALLBACK = f"{{{MC}}}Fallback"
+
+# Word's own footnote/endnote furniture, which is not authored content. Every OTHER
+# w:type value — including an explicitly written "normal" — is a real note the user can
+# see, so it must stay enumerable, searchable and editable.
+_NOTE_BOILERPLATE = {"separator", "continuationSeparator", "continuationNotice"}
+
 
 def _w(t):
     return f"{{{W}}}{t}"
@@ -90,25 +102,23 @@ def _para_runs(p):
     return out
 
 
-def _pre_content(r, t):
-    """True if run `r` has any non-rPr child strictly before text node `t`."""
-    for child in r:
-        if child is t:
-            return False
-        if child.tag != _w("rPr"):
-            return True
-    return False
+def _content_children(el):
+    """`el`'s children that are CONTENT, skipping the properties element every container
+    carries (`w:rPr`, `w:sdtPr`, `w:sdtEndPr`, `w:pPr`, ...). Counting `w:sdtPr` as content
+    would make the first run inside a content control look like it is NOT at the leading
+    edge, and an insert-before would then be written between `w:sdtPr` and `w:sdtContent`
+    — markup the schema does not allow, which Word silently repairs by pulling the new text
+    INSIDE the control."""
+    return [c for c in el
+            if isinstance(c.tag, str) and not c.tag.rsplit("}", 1)[-1].endswith("Pr")]
 
 
-def _post_content(r, t):
-    """True if run `r` has any non-rPr child strictly after text node `t`."""
-    seen = False
-    for child in r:
-        if seen and child.tag != _w("rPr"):
-            return True
-        if child is t:
-            seen = True
-    return False
+def _neighbours(r, t):
+    """(has_content_before, has_content_after) for text node `t` within run `r`, counting
+    every non-rPr sibling. One pass, so the two halves can never drift apart."""
+    kids = _content_children(r)
+    i = kids.index(t)
+    return i > 0, i < len(kids) - 1
 
 
 def _split_run(r, t, at):
@@ -167,7 +177,7 @@ def _isolate(p, start, end):
     pos = 0
     for r, t, ln in _text_segments(p):
         if pos <= start < pos + ln:
-            if start - pos > 0 or _pre_content(r, t):
+            if start - pos > 0 or _neighbours(r, t)[0]:
                 _split_run(r, t, start - pos)
             break
         pos += ln
@@ -177,7 +187,7 @@ def _isolate(p, start, end):
         if pos < end <= pos + ln:
             if end - pos < ln:
                 _split_run(r, t, end - pos)
-            elif _post_content(r, t):
+            elif _neighbours(r, t)[1]:
                 _split_run_after(r, t)
             break
         pos += ln
@@ -204,13 +214,29 @@ def _isolate(p, start, end):
 
 
 def _child_of(p, el):
-    """The ancestor of `el` (possibly `el` itself) whose parent is `p`. Used to hoist an
-    insertion out of a transparent container (hyperlink/content control) so new content
-    lands beside the container, not inside it."""
+    """The ancestor of `el` (possibly `el` itself) whose parent is `p`."""
     cur = el
     while cur.getparent() is not None and cur.getparent() is not p:
         cur = cur.getparent()
     return cur
+
+
+def _insert_anchor(p, run, *, before):
+    """The element new content should be attached beside, hoisting out of a transparent
+    container (hyperlink / content control) ONLY while `run` sits at that container's
+    matching edge. So text added after the last run of a hyperlink lands outside the link
+    — Word's own behaviour, links don't grow — while text added in the MIDDLE of a link
+    stays put instead of jumping past the whole link."""
+    cur = run
+    while True:
+        parent = cur.getparent()
+        if parent is None or parent is p:
+            return cur
+        kids = _content_children(parent)
+        at_edge = (cur is kids[0]) if before else (cur is kids[-1])
+        if not at_edge:
+            return cur
+        cur = parent
 
 
 def _paragraphs(doc_root):
@@ -218,15 +244,37 @@ def _paragraphs(doc_root):
     Story-tolerant: a `w:document` root scopes to its `w:body`; header/footer/footnote/
     endnote roots (`w:hdr`, `w:ftr`, `w:footnotes`, `w:endnotes`) have no body and are
     walked directly. Used by both `list` (to report the paragraph index) and
-    `add --paragraph N`, so the two share one enumeration."""
+    `add --paragraph N`, so the two share one enumeration.
+
+    Two subtrees are deliberately skipped: `mc:Fallback` (the legacy duplicate of a text
+    box that Word also writes under `mc:Choice` — counting both double-counts every
+    text-box phrase), and the `w:footnote`/`w:endnote` entries carrying a `w:type`
+    (Word's separator / continuationSeparator boilerplate, which is not authored
+    content and would otherwise shift every footnote paragraph index by two)."""
     body = doc_root.find(_w("body"))
     scope = body if body is not None else doc_root
-    return list(scope.iter(_w("p")))
+    out = []
+
+    def walk(el):
+        for child in el:
+            tag = child.tag
+            if not isinstance(tag, str) or tag == _FALLBACK:
+                continue
+            if (tag in (_w("footnote"), _w("endnote"))
+                    and child.get(_w("type")) in _NOTE_BOILERPLATE):
+                continue
+            if tag == _w("p"):
+                out.append(child)
+            walk(child)
+
+    walk(scope)
+    return out
 
 
-def _find_phrase(doc_root, text, occurrence):
-    """Locate the anchor text. Returns (paragraph, start, end). `occurrence` is 1-based;
-    if None and the text matches more than once, raise AmbiguousAnchor."""
+def _find_phrase_all(doc_root, text):
+    """Every match of `text` in this story, in document order, as (paragraph, start, end).
+    The single phrase-matching implementation: `_find_phrase` adds occurrence selection
+    for one story, and `_docx_revisions._anchor_in_stories` spans several."""
     matches = []
     for p in _paragraphs(doc_root):
         whole = "".join((t.text or "") for _, t, _ in _text_segments(p))
@@ -234,6 +282,13 @@ def _find_phrase(doc_root, text, occurrence):
         while i != -1:
             matches.append((p, i, i + len(text)))
             i = whole.find(text, i + 1)
+    return matches
+
+
+def _find_phrase(doc_root, text, occurrence):
+    """Locate the anchor text. Returns (paragraph, start, end). `occurrence` is 1-based;
+    if None and the text matches more than once, raise AmbiguousAnchor."""
+    matches = _find_phrase_all(doc_root, text)
     if not matches:
         raise AnchorNotFound(f"anchor text not found: {text!r}")
     if occurrence is None:

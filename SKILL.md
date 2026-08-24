@@ -14,7 +14,7 @@ description: |
   review feedback, batch of many edits, who changed what — in Word / Excel / PowerPoint or
   .docx/.xlsx/.pptx files. NOT for PDF or Google Docs.
 metadata:
-  version: 0.3.0
+  version: 0.3.1
   author: Deval Karia
 ---
 
@@ -88,7 +88,10 @@ Anchor for `add_comment` by format:
 - Excel: `--cell B2 [--sheet "Sheet name"]`  (sheet defaults to the first)
 - PowerPoint: `--slide N`
 `add` prints the new comment id; if a Word anchor phrase appears more than once the tool reports the
-count — re-run with `--occurrence`. Reply `ID` may be the thread root or any comment in it. Resolve
+count — re-run with `--occurrence`. **Word comments anchor in the document BODY only** (there is no
+`--part`): a phrase that exists only in a header/footer/footnote cannot carry a comment, and
+`--occurrence` counts body matches — unlike the editing commands below, whose occurrence numbers
+span every story. Reply `ID` may be the thread root or any comment in it. Resolve
 affects the whole thread. Deleting a reply removes just it; deleting a root removes the whole thread.
 
 ---
@@ -122,7 +125,7 @@ Changes* button. Creates the settings part when a file lacks one. It does not ac
 any existing changes.
 
 ## 9. Author a tracked insertion / deletion / replacement
-    python scripts/insert_text.py  --file F.docx --author NAME --text "..." <anchor>
+    python scripts/insert_text.py  --file F.docx --author NAME --text "..." <anchor> [--before]
     python scripts/delete_text.py  --file F.docx --author NAME <anchor>
     python scripts/replace_text.py --file F.docx --author NAME --text "NEW" <anchor>
 Anchor with `--anchor-text "phrase" [--occurrence N]` or `--paragraph N`, plus optional
@@ -130,7 +133,8 @@ Anchor with `--anchor-text "phrase" [--occurrence N]` or `--paragraph N`, plus o
 covers EVERY story; when a phrase matches in more than one place the error reports the count
 per part — pass `--occurrence` (numbered across the story order) or `--part`. `replace_text`
 is ONE tracked change-X-to-Y (a deletion + insertion pair, formatting inherited — exactly what
-a human edit with Track Changes on produces). All three turn Track Changes on automatically.
+a human edit with Track Changes on produces). `insert_text --before` puts the insertion before
+the anchor instead of after. All three turn Track Changes on automatically.
 
 ---
 ## DIRECT EDITS & BATCH (Word .docx only)
@@ -166,12 +170,17 @@ Rules:
 - `tracked` defaults to **true** for text edits — reviewable is the default; a direct edit
   must say `"tracked": false` explicitly.
 - Anchors take `text` (+ optional `occurrence`, `part`) or `paragraph`, like the CLIs.
-  Exception: `comment` anchors search the BODY only — comments are body-anchored, so
+  Numbers must be real JSON numbers and booleans real booleans — `"paragraph": "4"` or
+  `"resolved": "false"` are rejected up front (a quoted `false` is not `false`).
+- Exception: `comment` anchors search the BODY only — comments are body-anchored, so
   `part` is rejected there and `occurrence` counts body matches.
 - Edits apply **sequentially in list order** — a later anchor sees earlier edits' results.
-  Exception: text inside a TRACKED insertion is pending, not real, so it is NOT anchorable
-  by later entries (anchor on surrounding text, or use `"tracked": false` when a later entry
-  must target the new text).
+  Two consequences, both shared with running the commands one at a time: text a TRACKED
+  insertion added is pending, not real, so it is NOT anchorable by later entries (anchor on
+  surrounding text, or use `"tracked": false` when a later entry must target it); and a
+  TRACKED deletion removes its text from the anchorable string, so later `occurrence`
+  numbers count the document as it stands by then. **Prefer distinctive anchor phrases over
+  occurrence counting inside a batch.**
 - **All-or-nothing**: if any entry fails, the file is left completely untouched and the error
   names the failing entry. `--dry-run` executes in memory only and never writes.
 - `reply`/`resolve` target comment ids that exist BEFORE the batch (run list_comments first).
@@ -215,7 +224,7 @@ gap** that forced you into repetitive manual work, tell the user at the end of y
 they can log it at `github.com/devalkaria07/office-markup`. Do NOT report cosmetic
 preferences, speculative feature ideas, or anything at all when everything worked.
 
-## 15. Known limitations (v0.3.0)
+## 15. Known limitations (v0.3.1)
 - **Excel**: one thread per cell (reply to extend it); a cell holding a classic note refuses a
   new thread (the note is preserved). Sheets whose legacy drawing layer holds **form controls**
   (checkboxes, buttons) are refused entirely — regenerating around them risks Excel dropping
@@ -224,11 +233,16 @@ preferences, speculative feature ideas, or anything at all when everything worke
   comments can be listed and deleted, nothing more.
 - **Tracked changes are Word-only** (Excel's revision system is deprecated; PowerPoint has
   none). Anchors match only untracked text — text inside an existing tracked insertion or
-  deletion is not anchorable. A delete/replace (tracked or direct) whose target CROSSES a
-  hyperlink/content-control boundary — a link at either end of the phrase, a link in the
-  middle of it, or a paragraph anchor on a paragraph mixing plain text with a link — is
-  refused with guidance: edit the pieces separately (the text before the link, the link
-  text, the text after).
+  deletion is not anchorable.
+- **A delete/replace refuses rather than damage what it straddles.** Refused on BOTH paths,
+  with guidance naming what is in the way: a phrase crossing a hyperlink or content-control
+  boundary, or crossing another author's tracked change (moving it would restore their text
+  in the wrong place). Refused for **direct edits only**: a phrase containing a comment or
+  footnote reference mark, or an embedded image/object — a direct edit deletes those
+  outright, orphaning the comment/note. The **tracked** commands handle exactly that edit
+  safely: like Word itself, they move the mark or picture into the tracked deletion, so
+  accepting removes it with the text and rejecting brings it back intact. So if a direct
+  edit is refused for a reference mark or a picture, use `delete_text` / `replace_text`.
 - **PowerPoint legacy comments** (pre-"modern", `p:cm`): invisible to the skill — list shows
   none, and adding creates a modern part alongside them. Rare; documented, not handled.
 - `edit_text` / `apply_edits` are Word-only.
